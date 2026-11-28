@@ -1,0 +1,37 @@
+cartesian_hybrid_iac1_controller:
+  ros__parameters:
+    type: fr3_contact_controller/CartesianHybridIac1Controller
+    force_sensor: fr3_tcp
+    flange_frame: fr3_link8
+    robot_state_topic: /franka_robot_state_broadcaster/robot_state
+    # Supply both transforms if the backend has no Franka state broadcaster.
+    # flange_to_tool: [x, y, z, qx, qy, qz, qw]
+    # tool_to_stiffness: [x, y, z, qx, qy, qz, qw]
+    require_contact_pose: false
+    contact_pose: [-0.0928884, -0.00263345, 0.104298, -2.23572, 0.0396702, 2.21875, 0.779948]
+
+    force_target: 3.0
+    max_measured_force: 12.0
+    force_kp: 1.0
+    force_ramp: 0.1
+    contact_loss: 0.25
+
+    # Signed base-frame offsets from first confirmed contact.
+    x_offset_m: 0.1
+    z_offset_m: 0.0
+    trajectory_duration_s: 40.0
+    run_duration_s: 40.0
+    nominal_angle_rad: 0.0
+    initial_effective_angle_rad: 0.0
+    max_angle_offset_rad: 0.4363323130
+    adaptation_gamma: 0.001
+    motion_kp: 25.0
+    motion_kv: 22.0
+    max_motion_acceleration_m_s2: 6.0
+    model_difference_step_s: 0.0001
+    min_xz_singular_value_m_rad: 0.05
+    max_x_speed_m_s: 0.5
+    max_vertical_speed: 0.5
+    max_target_offset_m: 0.10
+    max_task_wrench_N: 12.0
+    active_excursion_rad: 0.30

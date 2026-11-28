@@ -23,4 +23,10 @@
     base_class_type="controller_interface::ControllerInterface">
     <description>Base-frame Z force control with a vertical tool axis.</description>
   </class>
+  <class
+    name="fr3_contact_controller/CartesianHybridIac1Controller"
+    type="fr3_contact_controller::CartesianHybridIac1Controller"
+    base_class_type="controller_interface::ControllerInterface">
+    <description>IAC1E2 Cartesian X/Z trajectory tracking with adaptive contact force control.</description>
+  </class>
 </library>

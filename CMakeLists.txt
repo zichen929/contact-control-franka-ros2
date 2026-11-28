@@ -33,6 +33,7 @@ endif()
 add_library(${PROJECT_NAME} SHARED
   src/cartesian_force_controller.cpp
   src/cartesian_hybrid_controller.cpp
+  src/cartesian_hybrid_iac1_controller.cpp
   src/joint_controller.cpp
 )
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
@@ -60,7 +61,12 @@ install(TARGETS ${PROJECT_NAME}
   LIBRARY DESTINATION lib
 )
 install(DIRECTORY include/ DESTINATION include)
-install(FILES cartesian_force_controller.yaml cartesian_hybrid_controller.yaml joint_controller.yaml
-  DESTINATION share/${PROJECT_NAME})
+install(FILES
+  cartesian_force_controller.yaml
+  cartesian_hybrid_controller.yaml
+  cartesian_hybrid_iac1_controller.yaml
+  joint_controller.yaml
+  DESTINATION share/${PROJECT_NAME}
+)
 
 ament_package()
