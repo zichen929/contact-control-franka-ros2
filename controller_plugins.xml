@@ -17,4 +17,10 @@
     base_class_type="controller_interface::ControllerInterface">
     <description>Base-frame X motion and Z contact force control using FR3 joints 2 and 4.</description>
   </class>
+  <class
+    name="fr3_contact_controller/CartesianForceVerticalController"
+    type="fr3_contact_controller::CartesianForceVerticalController"
+    base_class_type="controller_interface::ControllerInterface">
+    <description>Base-frame Z force control with a vertical tool axis.</description>
+  </class>
 </library>

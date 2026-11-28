@@ -31,6 +31,8 @@ using Joints = std::array<double, 7>;
 using Telemetry = std_msgs::msg::Float64MultiArray;
 constexpr std::size_t joint2 = 1;
 constexpr std::size_t joint4 = 3;
+constexpr std::size_t joint5 = 4;
+constexpr std::size_t joint6 = 5;
 constexpr Joints hold_kp{600, 120, 600, 120, 250, 150, 50};
 constexpr Joints hold_kd{50, 12, 50, 12, 30, 25, 15};
 constexpr Joints effort_limit{12, 12, 12, 12, 5, 5, 5};
@@ -104,6 +106,12 @@ struct RobotTransforms
   std::chrono::steady_clock::time_point received{};
 };
 
+struct WristReference
+{
+  Eigen::Vector2d position;
+  Eigen::Vector2d velocity;
+};
+
 template<typename Interfaces>
 std::size_t find_interface(const Interfaces & interfaces, const std::string & name)
 {
@@ -125,6 +133,7 @@ class CartesianForceController : public controller_interface::ControllerInterfac
 
 protected:
   explicit CartesianForceController(HybridContact hybrid) : hybrid_(std::move(hybrid)) {}
+  explicit CartesianForceController(bool vertical) : vertical_(vertical) {}
 
 public:
   CartesianForceController() = default;
@@ -517,6 +526,13 @@ public:
       }
     }
 
+    std::optional<WristReference> wrist;
+    if (vertical_ && phase_ == Phase::force_control) {
+      wrist = vertical_reference(flange.rotation().col(2));
+      if (!wrist) {
+        return stop(Phase::invalid_state, dt, step);
+      }
+    }
     const double blend = smooth_step(phase_elapsed_ / transition_duration);
     Joints command{};
     bool active_limited = false;
@@ -536,6 +552,10 @@ public:
         const double force_effort = -compression_ * z_jacobian[index] +
           (hybrid_ ? wrench_x * planar_jacobian(0, index) : 0.0);
         raw = handoff_effort_[i] + blend * (force_effort - handoff_effort_[i]);
+      } else if (wrist && (i == joint5 || i == joint6)) {
+        const auto index = i - joint5;
+        raw = hold_kp[i] * (wrist->position[index] - q_[q_index_[i]]) +
+          hold_kd[i] * (wrist->velocity[index] - velocity);
       }
       if (!std::isfinite(raw)) {
         return stop(Phase::invalid_state, dt, step);
@@ -689,6 +709,47 @@ private:
     telemetry_->unlockAndPublish();
   }
 
+  std::optional<WristReference> vertical_reference(const Eigen::Vector3d & shaft) const
+  {
+    const auto angular = jacobian_.bottomRows<3>();
+    const Eigen::Vector3d down = -Eigen::Vector3d::UnitZ();
+    const Eigen::Vector3d axis5 = angular.col(v_index_[joint5]);
+    const Eigen::Vector3d axis6 = angular.col(v_index_[joint6]);
+    // Joint 5 turns joint 6's axis horizontal, then joint 6 aligns the shaft with base -Z.
+    Eigen::Vector3d target_axis6 = axis5.cross(down);
+    const double axis_norm = target_axis6.norm();
+    if (!std::isfinite(axis_norm) || axis_norm < 1e-3) {
+      return std::nullopt;
+    }
+    target_axis6 /= axis6.dot(target_axis6) < 0.0 ? -axis_norm : axis_norm;
+    const double delta5 = std::atan2(axis5.dot(axis6.cross(target_axis6)), axis6.dot(target_axis6));
+    const Eigen::Vector3d turned_shaft = Eigen::AngleAxisd(delta5, axis5) * shaft;
+    const double delta6 = std::atan2(target_axis6.dot(turned_shaft.cross(down)), turned_shaft.dot(down));
+
+    Eigen::Vector3d upstream_omega = Eigen::Vector3d::Zero();
+    for (std::size_t i = 0; i < joint5; ++i) {
+      upstream_omega += angular.col(v_index_[i]) * dq_[v_index_[i]];
+    }
+    const auto horizontal_axis5 = axis5.head<2>();
+    const WristReference reference{
+      {q_[q_index_[joint5]] + delta5, q_[q_index_[joint6]] + delta6},
+      {-upstream_omega.head<2>().dot(horizontal_axis5) / horizontal_axis5.squaredNorm(),
+        -upstream_omega.dot(target_axis6)},
+    };
+    if (!reference.position.allFinite() || !reference.velocity.allFinite()) {
+      return std::nullopt;
+    }
+    for (std::size_t i : {joint5, joint6}) {
+      const int q_index = q_index_[i];
+      if (reference.position[i - joint5] <= model_.lowerPositionLimit[q_index] ||
+        reference.position[i - joint5] >= model_.upperPositionLimit[q_index])
+      {
+        return std::nullopt;
+      }
+    }
+    return reference;
+  }
+
   std::string sensor_;
   std::array<std::string, 7> joints_;
   std::array<std::size_t, 7> positions_{}, velocities_{}, efforts_{};
@@ -709,6 +770,7 @@ private:
   rclcpp::Subscription<franka_msgs::msg::FrankaRobotState>::SharedPtr state_subscription_;
   bool use_robot_transforms_{true};
   bool require_contact_pose_{false};
+  bool vertical_{false};
   bool origin_pending_{false};
   bool contact_confirmed_{false};
   Phase phase_{Phase::taring};
@@ -724,9 +786,17 @@ class CartesianHybridController : public CartesianForceController
 public:
   CartesianHybridController() : CartesianForceController(HybridContact{}) {}
 };
+
+class CartesianForceVerticalController : public CartesianForceController
+{
+public:
+  CartesianForceVerticalController() : CartesianForceController(true) {}
+};
 }  // namespace fr3_contact_controller
 
 PLUGINLIB_EXPORT_CLASS(
   fr3_contact_controller::CartesianForceController, controller_interface::ControllerInterface)
 PLUGINLIB_EXPORT_CLASS(
   fr3_contact_controller::CartesianHybridController, controller_interface::ControllerInterface)
+PLUGINLIB_EXPORT_CLASS(
+  fr3_contact_controller::CartesianForceVerticalController, controller_interface::ControllerInterface)
