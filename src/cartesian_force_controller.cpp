@@ -178,6 +178,7 @@ public:
       auto_declare<double>("force_ki", 0.5);
     }
     if (iac1_) {
+      auto_declare<bool>("vertical_wrist", false);
       for (const auto & [name, field] : iac1_parameters) {
         auto_declare<double>(name, (*iac1_).*field);
       }
@@ -243,6 +244,7 @@ public:
         ki_ = node->get_parameter("force_ki").as_double();
       }
       if (iac1_) {
+        vertical_ = node->get_parameter("vertical_wrist").as_bool();
         for (const auto & [name, field] : iac1_parameters) {
           (*iac1_).*field = node->get_parameter(name).as_double();
         }
@@ -316,7 +318,7 @@ public:
         *node, "~/force_tracking", rclcpp::QoS(10));
       telemetry_ = std::make_unique<realtime_tools::RealtimePublisher<Telemetry>>(publisher);
       telemetry_->lock();
-      telemetry_->msg_.data.resize(iac1_ ? 28 : hybrid_ ? 21 : 17);
+      telemetry_->msg_.data.resize(iac1_ ? (vertical_ ? 29 : 28) : hybrid_ ? 21 : 17);
       telemetry_->unlock();
       state_subscription_.reset();
       robot_transforms_.writeFromNonRT(RobotTransforms{});
@@ -371,6 +373,7 @@ public:
     for (std::size_t i = 0; i < joints_.size(); ++i) {
       start_[i] = q_[q_index_[i]];
     }
+    joint6_reference_ = start_[joint6];
     if (!stationary_at(require_contact_pose_ ? contact_pose_ : start_)) {
       RCLCPP_ERROR(
         get_node()->get_logger(),
@@ -434,7 +437,7 @@ public:
     pinocchio::updateFramePlacement(model_, *data_, flange_frame_);
     pinocchio::getFrameJacobian(
       model_, *data_, flange_frame_, pinocchio::LOCAL_WORLD_ALIGNED, jacobian_);
-    const auto & flange = data_->oMf[flange_frame_];
+    const auto flange = data_->oMf[flange_frame_];
     const auto tool = flange * flange_to_tool_;
     tool_position_ = tool.translation();
     const Eigen::Vector3d force = -(tool.rotation() * tool_to_stiffness_.rotation()) * sensor_force;
@@ -615,6 +618,7 @@ public:
       if (!wrist) {
         return stop(Phase::invalid_state, dt, step);
       }
+      joint6_reference_ = wrist->position[1];
     }
     const double blend = smooth_step(phase_elapsed_ / transition_duration);
     Joints command{};
@@ -622,7 +626,8 @@ public:
     for (std::size_t i = 0; i < joints_.size(); ++i) {
       const double position_error = start_[i] - q_[q_index_[i]];
       const bool active = active_joint(i);
-      const double excursion = iac1_ && active ? iac1_->joint_excursion :
+      const bool tracking_wrist = wrist && (i == joint5 || i == joint6);
+      const double excursion = iac1_ && (active || tracking_wrist) ? iac1_->joint_excursion :
         hybrid_ && active && phase_ == Phase::force_control ?
         (i == joint2 ? hybrid_->joint2_excursion : hybrid_->joint4_excursion) :
         (active ? 0.10 : 0.08);
@@ -637,7 +642,7 @@ public:
           -compression_ * z_jacobian[index] +
           (hybrid_ ? wrench_x * planar_jacobian(0, index) : 0.0);
         raw = handoff_effort_[i] + blend * (force_effort - handoff_effort_[i]);
-      } else if (wrist && (i == joint5 || i == joint6)) {
+      } else if (tracking_wrist) {
         const auto index = i - joint5;
         raw = hold_kp[i] * (wrist->position[index] - q_[q_index_[i]]) +
           hold_kd[i] * (wrist->velocity[index] - velocity);
@@ -877,6 +882,9 @@ private:
       values[25] = iac1_->estimate;
       values[26] = iac1_->estimate_rate;
       values[27] = iac1_->nominal_angle;
+      if (vertical_) {
+        values[28] = joint6_reference_;
+      }
     }
     telemetry_->unlockAndPublish();
   }
@@ -953,6 +961,7 @@ private:
   double tare_time_{}, contact_start_{}, horizontal_speed_{};
   double elapsed_{}, phase_elapsed_{}, contact_time_{}, integral_{}, preload_{}, vertical_speed_{};
   double measured_{}, reference_{}, compression_{}, publish_elapsed_{};
+  double joint6_reference_{};
 };
 
 class CartesianHybridController : public CartesianForceController
