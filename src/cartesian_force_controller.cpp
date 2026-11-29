@@ -179,6 +179,7 @@ public:
     }
     if (iac1_) {
       auto_declare<bool>("vertical_wrist", false);
+      auto_declare<bool>("force_feedback_base_z", false);
       for (const auto & [name, field] : iac1_parameters) {
         auto_declare<double>(name, (*iac1_).*field);
       }
@@ -245,6 +246,7 @@ public:
       }
       if (iac1_) {
         vertical_ = node->get_parameter("vertical_wrist").as_bool();
+        force_feedback_base_z_ = node->get_parameter("force_feedback_base_z").as_bool();
         for (const auto & [name, field] : iac1_parameters) {
           (*iac1_).*field = node->get_parameter(name).as_double();
         }
@@ -448,7 +450,8 @@ public:
     const Eigen::Vector2d planar_force(force.x(), force.z());
     const Eigen::Vector2d planar_position(tool_position_.x(), tool_position_.z());
     Eigen::Vector2d tared_force = planar_force - tare_;
-    measured_ = iac1_ ? tared_force.norm() : tared_force.y();
+    const bool magnitude_feedback = iac1_ && !force_feedback_base_z_;
+    measured_ = magnitude_feedback ? tared_force.norm() : tared_force.y();
     if (!std::isfinite(measured_) || std::abs(measured_) > max_measured_force_) {
       return stop(Phase::force_limit, dt, step);
     }
@@ -529,7 +532,7 @@ public:
       if (tare_time_ >= tare_duration) {
         tare_ = tare_sum_ / tare_time_;
         tared_force = planar_force - tare_;
-        measured_ = iac1_ ? tared_force.norm() : tared_force.y();
+        measured_ = magnitude_feedback ? tared_force.norm() : tared_force.y();
         if (std::abs(measured_) > max_measured_force_) {
           return stop(Phase::force_limit, dt, step);
         }
@@ -952,6 +955,7 @@ private:
   bool use_robot_transforms_{true};
   bool require_contact_pose_{false};
   bool vertical_{false};
+  bool force_feedback_base_z_{false};
   bool origin_pending_{false};
   bool contact_confirmed_{false};
   Phase phase_{Phase::taring};
