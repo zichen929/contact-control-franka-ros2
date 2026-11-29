@@ -183,6 +183,7 @@ public:
       auto_declare<double>("friction_compensation_mu", 0.0);
       auto_declare<double>("friction_compensation_radius_m", 0.0);
       auto_declare<double>("friction_compensation_stiffness", 0.0);
+      auto_declare<bool>("friction_compensation_estimated_geometry", false);
       for (const auto & [name, field] : iac1_parameters) {
         auto_declare<double>(name, (*iac1_).*field);
       }
@@ -257,7 +258,10 @@ public:
         friction_mu_ = node->get_parameter("friction_compensation_mu").as_double();
         friction_radius_ = node->get_parameter("friction_compensation_radius_m").as_double();
         friction_stiffness_ = node->get_parameter("friction_compensation_stiffness").as_double();
+        estimated_friction_geometry_ =
+          node->get_parameter("friction_compensation_estimated_geometry").as_bool();
         if (!std::isfinite(friction_mu_) || friction_mu_ < 0.0 ||
+          (estimated_friction_geometry_ && friction_mu_ == 0.0) ||
           (friction_mu_ > 0.0 && (!vertical_ || force_feedback_base_z_ ||
           !std::isfinite(friction_radius_) || friction_radius_ <= 0.0 ||
           !std::isfinite(friction_stiffness_) || friction_stiffness_ <= 0.0)))
@@ -338,7 +342,7 @@ public:
       telemetry_ = std::make_unique<realtime_tools::RealtimePublisher<Telemetry>>(publisher);
       telemetry_->lock();
       telemetry_->msg_.data.resize(iac1_ ? (vertical_ ? 29 : 28) +
-        (friction_mu_ > 0.0 ? 3 : 0) : hybrid_ ? 21 : 17);
+        (friction_mu_ > 0.0 ? 3 : 0) + (estimated_friction_geometry_ ? 1 : 0) : hybrid_ ? 21 : 17);
       telemetry_->unlock();
       state_subscription_.reset();
       robot_transforms_.writeFromNonRT(RobotTransforms{});
@@ -398,7 +402,8 @@ public:
       start_[i] = q_[q_index_[i]];
     }
     joint6_reference_ = start_[joint6];
-    predicted_friction_x_ = 0.0;
+    predicted_friction_ = 0.0;
+    friction_angle_ = 0.0;
     if (!stationary_at(require_contact_pose_ ? contact_pose_ : start_)) {
       RCLCPP_ERROR(
         get_node()->get_logger(),
@@ -595,12 +600,20 @@ public:
     if (iac1_ && phase_ == Phase::force_control) {
       Eigen::Vector2d friction_compensation = Eigen::Vector2d::Zero();
       if (friction_mu_ > 0.0) {
-        const auto contact_x = (planar_jacobian.row(0) - friction_radius_ * jacobian_.row(4)).eval();
-        const double limit = friction_mu_ * analytic_force_.y();
-        predicted_friction_x_ = std::clamp(
-          predicted_friction_x_ - friction_stiffness_ * dt * contact_x.dot(dq_), -limit, limit);
-        const Eigen::Vector2d contact_active(contact_x[active_v[0]], contact_x[active_v[1]]);
-        friction_compensation = -predicted_friction_x_ *
+        // Use the effective angle available before advancing IAC1E2 for this sample.
+        const double angle = estimated_friction_geometry_ ? iac1_->effective_angle : 0.0;
+        const Eigen::Vector2d tangent(std::cos(angle), std::sin(angle));
+        const Eigen::Vector2d normal(-tangent.y(), tangent.x());
+        const auto contact_tangent =
+          (tangent.transpose() * planar_jacobian - friction_radius_ * jacobian_.row(4)).eval();
+        const double limit = friction_mu_ * std::max(0.0, normal.dot(analytic_force_));
+        predicted_friction_ = std::clamp(
+          predicted_friction_ * std::cos(angle - friction_angle_) -
+          friction_stiffness_ * dt * contact_tangent.dot(dq_), -limit, limit);
+        friction_angle_ = angle;
+        const Eigen::Vector2d contact_active(
+          contact_tangent[active_v[0]], contact_tangent[active_v[1]]);
+        friction_compensation = -predicted_friction_ *
           active_jacobian.inverse().transpose() * contact_active;
       }
       const auto status = update_iac1(
@@ -939,7 +952,10 @@ private:
       if (friction_mu_ > 0.0) {
         values[29] = analytic_force_.x();
         values[30] = analytic_force_.y();
-        values[31] = -predicted_friction_x_;
+        values[31] = -predicted_friction_;
+      }
+      if (estimated_friction_geometry_) {
+        values[32] = friction_angle_;
       }
     }
     telemetry_->unlockAndPublish();
@@ -1021,7 +1037,9 @@ private:
   double joint6_reference_{};
   std::array<std::size_t, 2> analytic_force_indices_{};
   Eigen::Vector2d analytic_force_{Eigen::Vector2d::Zero()};
-  double friction_mu_{}, friction_radius_{}, friction_stiffness_{}, predicted_friction_x_{};
+  double friction_mu_{}, friction_radius_{}, friction_stiffness_{}, predicted_friction_{};
+  double friction_angle_{};
+  bool estimated_friction_geometry_{false};
 };
 
 class CartesianHybridController : public CartesianForceController
