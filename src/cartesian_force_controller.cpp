@@ -179,6 +179,7 @@ public:
     }
     if (iac1_) {
       auto_declare<bool>("vertical_wrist", false);
+      auto_declare<bool>("align_wrist_until_contact", false);
       auto_declare<bool>("force_feedback_base_z", false);
       auto_declare<double>("friction_compensation_mu", 0.0);
       auto_declare<double>("friction_compensation_radius_m", 0.0);
@@ -254,6 +255,7 @@ public:
       }
       if (iac1_) {
         vertical_ = node->get_parameter("vertical_wrist").as_bool();
+        align_wrist_until_contact_ = node->get_parameter("align_wrist_until_contact").as_bool();
         force_feedback_base_z_ = node->get_parameter("force_feedback_base_z").as_bool();
         friction_mu_ = node->get_parameter("friction_compensation_mu").as_double();
         friction_radius_ = node->get_parameter("friction_compensation_radius_m").as_double();
@@ -262,11 +264,11 @@ public:
           node->get_parameter("friction_compensation_estimated_geometry").as_bool();
         if (!std::isfinite(friction_mu_) || friction_mu_ < 0.0 ||
           (estimated_friction_geometry_ && friction_mu_ == 0.0) ||
-          (friction_mu_ > 0.0 && (!vertical_ || force_feedback_base_z_ ||
+          (friction_mu_ > 0.0 && (force_feedback_base_z_ ||
           !std::isfinite(friction_radius_) || friction_radius_ <= 0.0 ||
           !std::isfinite(friction_stiffness_) || friction_stiffness_ <= 0.0)))
         {
-          throw std::invalid_argument("Invalid vertical-wrist friction compensation settings");
+          throw std::invalid_argument("Invalid friction compensation settings");
         }
         for (const auto & [name, field] : iac1_parameters) {
           (*iac1_).*field = node->get_parameter(name).as_double();
@@ -341,7 +343,7 @@ public:
         *node, "~/force_tracking", rclcpp::QoS(10));
       telemetry_ = std::make_unique<realtime_tools::RealtimePublisher<Telemetry>>(publisher);
       telemetry_->lock();
-      telemetry_->msg_.data.resize(iac1_ ? (vertical_ ? 29 : 28) +
+      telemetry_->msg_.data.resize(iac1_ ? 28 + (vertical_ || friction_mu_ > 0.0) +
         (friction_mu_ > 0.0 ? 3 : 0) + (estimated_friction_geometry_ ? 1 : 0) : hybrid_ ? 21 : 17);
       telemetry_->unlock();
       state_subscription_.reset();
@@ -676,7 +678,9 @@ public:
     }
 
     std::optional<WristReference> wrist;
-    if (vertical_ && phase_ == Phase::force_control) {
+    if ((vertical_ || (align_wrist_until_contact_ && !contact_confirmed_)) &&
+      phase_ == Phase::force_control)
+    {
       wrist = vertical_reference(flange.rotation().col(2));
       if (!wrist) {
         return stop(Phase::invalid_state, dt, step);
@@ -946,8 +950,8 @@ private:
       values[25] = iac1_->estimate;
       values[26] = iac1_->estimate_rate;
       values[27] = iac1_->nominal_angle;
-      if (vertical_) {
-        values[28] = joint6_reference_;
+      if (vertical_ || friction_mu_ > 0.0) {
+        values[28] = vertical_ || !contact_confirmed_ ? joint6_reference_ : start_[joint6];
       }
       if (friction_mu_ > 0.0) {
         values[29] = analytic_force_.x();
@@ -1024,6 +1028,7 @@ private:
   bool use_robot_transforms_{true};
   bool require_contact_pose_{false};
   bool vertical_{false};
+  bool align_wrist_until_contact_{false};
   bool force_feedback_base_z_{false};
   bool origin_pending_{false};
   bool contact_confirmed_{false};
