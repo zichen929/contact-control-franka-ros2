@@ -180,6 +180,9 @@ public:
     if (iac1_) {
       auto_declare<bool>("vertical_wrist", false);
       auto_declare<bool>("force_feedback_base_z", false);
+      auto_declare<double>("friction_compensation_mu", 0.0);
+      auto_declare<double>("friction_compensation_radius_m", 0.0);
+      auto_declare<double>("friction_compensation_stiffness", 0.0);
       for (const auto & [name, field] : iac1_parameters) {
         auto_declare<double>(name, (*iac1_).*field);
       }
@@ -214,6 +217,10 @@ public:
     for (const auto * axis : {"/force.x", "/force.y", "/force.z"}) {
       config.names.push_back(sensor_ + axis);
     }
+    if (friction_mu_ > 0.0) {
+      config.names.insert(config.names.end(), {"fr3/analytic_tangential_force",
+        "fr3/analytic_normal_force"});
+    }
     return config;
   }
 
@@ -247,6 +254,16 @@ public:
       if (iac1_) {
         vertical_ = node->get_parameter("vertical_wrist").as_bool();
         force_feedback_base_z_ = node->get_parameter("force_feedback_base_z").as_bool();
+        friction_mu_ = node->get_parameter("friction_compensation_mu").as_double();
+        friction_radius_ = node->get_parameter("friction_compensation_radius_m").as_double();
+        friction_stiffness_ = node->get_parameter("friction_compensation_stiffness").as_double();
+        if (!std::isfinite(friction_mu_) || friction_mu_ < 0.0 ||
+          (friction_mu_ > 0.0 && (!vertical_ || force_feedback_base_z_ ||
+          !std::isfinite(friction_radius_) || friction_radius_ <= 0.0 ||
+          !std::isfinite(friction_stiffness_) || friction_stiffness_ <= 0.0)))
+        {
+          throw std::invalid_argument("Invalid vertical-wrist friction compensation settings");
+        }
         for (const auto & [name, field] : iac1_parameters) {
           (*iac1_).*field = node->get_parameter(name).as_double();
         }
@@ -320,7 +337,8 @@ public:
         *node, "~/force_tracking", rclcpp::QoS(10));
       telemetry_ = std::make_unique<realtime_tools::RealtimePublisher<Telemetry>>(publisher);
       telemetry_->lock();
-      telemetry_->msg_.data.resize(iac1_ ? (vertical_ ? 29 : 28) : hybrid_ ? 21 : 17);
+      telemetry_->msg_.data.resize(iac1_ ? (vertical_ ? 29 : 28) +
+        (friction_mu_ > 0.0 ? 3 : 0) : hybrid_ ? 21 : 17);
       telemetry_->unlock();
       state_subscription_.reset();
       robot_transforms_.writeFromNonRT(RobotTransforms{});
@@ -363,6 +381,10 @@ public:
       for (std::size_t i = 0; i < forces_.size(); ++i) {
         forces_[i] = find_interface(state_interfaces_, state_names[2 * joints_.size() + i]);
       }
+      if (friction_mu_ > 0.0) {
+        analytic_force_indices_[0] = find_interface(state_interfaces_, "fr3/analytic_tangential_force");
+        analytic_force_indices_[1] = find_interface(state_interfaces_, "fr3/analytic_normal_force");
+      }
     } catch (const std::invalid_argument & error) {
       RCLCPP_ERROR(get_node()->get_logger(), "%s", error.what());
       return Callback::ERROR;
@@ -376,6 +398,7 @@ public:
       start_[i] = q_[q_index_[i]];
     }
     joint6_reference_ = start_[joint6];
+    predicted_friction_x_ = 0.0;
     if (!stationary_at(require_contact_pose_ ? contact_pose_ : start_)) {
       RCLCPP_ERROR(
         get_node()->get_logger(),
@@ -447,7 +470,17 @@ public:
       return stop(Phase::invalid_state, dt, step);
     }
     elapsed_ += dt;
-    const Eigen::Vector2d planar_force(force.x(), force.z());
+    Eigen::Vector2d planar_force(force.x(), force.z());
+    if (friction_mu_ > 0.0) {
+      for (std::size_t i = 0; i < analytic_force_indices_.size(); ++i) {
+        const auto component = state_interfaces_[analytic_force_indices_[i]].get_optional();
+        if (!component || !std::isfinite(*component) || (i == 1 && *component < 0.0)) {
+          return stop(Phase::invalid_state, dt, step);
+        }
+        analytic_force_[i] = *component;
+      }
+      planar_force = analytic_force_;
+    }
     const Eigen::Vector2d planar_position(tool_position_.x(), tool_position_.z());
     Eigen::Vector2d tared_force = planar_force - tare_;
     const bool magnitude_feedback = iac1_ && !force_feedback_base_z_;
@@ -531,6 +564,9 @@ public:
       }
       if (tare_time_ >= tare_duration) {
         tare_ = tare_sum_ / tare_time_;
+        if (friction_mu_ > 0.0) {
+          tare_.setZero();
+        }
         tared_force = planar_force - tare_;
         measured_ = magnitude_feedback ? tared_force.norm() : tared_force.y();
         if (std::abs(measured_) > max_measured_force_) {
@@ -557,7 +593,18 @@ public:
     reference_ = 0.0;
     double raw_force = 0.0;
     if (iac1_ && phase_ == Phase::force_control) {
-      const auto status = update_iac1(planar_position, tared_force, active_jacobian, active_v, dt);
+      Eigen::Vector2d friction_compensation = Eigen::Vector2d::Zero();
+      if (friction_mu_ > 0.0) {
+        const auto contact_x = (planar_jacobian.row(0) - friction_radius_ * jacobian_.row(4)).eval();
+        const double limit = friction_mu_ * analytic_force_.y();
+        predicted_friction_x_ = std::clamp(
+          predicted_friction_x_ - friction_stiffness_ * dt * contact_x.dot(dq_), -limit, limit);
+        const Eigen::Vector2d contact_active(contact_x[active_v[0]], contact_x[active_v[1]]);
+        friction_compensation = -predicted_friction_x_ *
+          active_jacobian.inverse().transpose() * contact_active;
+      }
+      const auto status = update_iac1(
+        planar_position, tared_force, active_jacobian, active_v, dt, friction_compensation);
       if (status != Phase::force_control) {
         return stop(status, dt, step);
       }
@@ -684,7 +731,8 @@ public:
 private:
   Phase update_iac1(
     const Eigen::Vector2d & position, const Eigen::Vector2d & force,
-    const Eigen::Matrix2d & jacobian, const std::array<int, 2> & active_v, double dt)
+    const Eigen::Matrix2d & jacobian, const std::array<int, 2> & active_v, double dt,
+    const Eigen::Vector2d & friction_compensation)
   {
     const Eigen::Vector2d normal = iac1_->nominal_normal();
     bool first_contact = false;
@@ -730,7 +778,7 @@ private:
     switch (iac1_->update(
         model_, *data_, q_, active_velocity, jacobian, {q_index_[joint2], q_index_[joint4]},
         active_v, flange_frame_, flange_to_tool_, position, measured_, compression_, elapsed,
-        first_contact))
+        first_contact, friction_compensation))
     {
       case Iac1Status::ok:
         return Phase::force_control;
@@ -888,6 +936,11 @@ private:
       if (vertical_) {
         values[28] = joint6_reference_;
       }
+      if (friction_mu_ > 0.0) {
+        values[29] = analytic_force_.x();
+        values[30] = analytic_force_.y();
+        values[31] = -predicted_friction_x_;
+      }
     }
     telemetry_->unlockAndPublish();
   }
@@ -966,6 +1019,9 @@ private:
   double elapsed_{}, phase_elapsed_{}, contact_time_{}, integral_{}, preload_{}, vertical_speed_{};
   double measured_{}, reference_{}, compression_{}, publish_elapsed_{};
   double joint6_reference_{};
+  std::array<std::size_t, 2> analytic_force_indices_{};
+  Eigen::Vector2d analytic_force_{Eigen::Vector2d::Zero()};
+  double friction_mu_{}, friction_radius_{}, friction_stiffness_{}, predicted_friction_x_{};
 };
 
 class CartesianHybridController : public CartesianForceController

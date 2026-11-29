@@ -87,7 +87,8 @@ Iac1Status Iac1Tracking::update(
   const Eigen::Matrix2d & jacobian, const std::array<int, 2> & active_q,
   const std::array<int, 2> & active_v, pinocchio::FrameIndex flange_frame,
   const pinocchio::SE3 & flange_to_tool, const Eigen::Vector2d & position,
-  double measured, double compression, double elapsed, bool first_contact)
+  double measured, double compression, double elapsed, bool first_contact,
+  const Eigen::Vector2d & friction_compensation)
 {
   // Differentiate along the active joint velocities with the held joints fixed.
   std::array<Eigen::Matrix2d, 2> sampled_jacobian, sampled_inertia;
@@ -157,7 +158,8 @@ Iac1Status Iac1Tracking::update(
   const Eigen::Vector2d effective_normal = normal(effective_angle);
   estimate_rate = gamma * tangent.dot(
     motion + inertia_rate * velocity + effective_normal * (measured - compression));
-  wrench = bias + motion - compression * effective_normal;
+  // In the reduced update law, the feedforward and the matching predicted load cancel.
+  wrench = bias + motion - compression * effective_normal + friction_compensation;
   if (!std::isfinite(estimate_rate) || !wrench.allFinite()) {
     return Iac1Status::invalid;
   }

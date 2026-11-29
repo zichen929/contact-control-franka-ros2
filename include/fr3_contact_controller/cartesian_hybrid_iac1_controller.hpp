@@ -48,7 +48,8 @@ struct Iac1Tracking
     const Eigen::Matrix2d & jacobian, const std::array<int, 2> & active_q,
     const std::array<int, 2> & active_v, pinocchio::FrameIndex flange_frame,
     const pinocchio::SE3 & flange_to_tool, const Eigen::Vector2d & position,
-    double measured, double compression, double elapsed, bool first_contact);
+    double measured, double compression, double elapsed, bool first_contact,
+    const Eigen::Vector2d & friction_compensation = Eigen::Vector2d::Zero());
 
 private:
   Eigen::VectorXd sample_q_, reduced_velocity_;
